@@ -402,8 +402,244 @@ def test_one_big_jump_can_auto_cutover_and_withdraw_together():
     assert state["preferred_prefix"] == NEW
     assert query(OLD_HOST)["disposition"] == "withdrawn"
     assert query(NEW_HOST)["uplink"] == BETA
-    # 事件流中撤路仍只发生一次（嵌套 process_due 不得重复记录）
+    # 事件流中撤路仍只发生一次（嵌套 _settle_due_withdrawals 不得重复记录）
     withdrawals = [
         e for e in client.get("/api/events").json()["events"] if e["type"] == "route_withdrawn"
     ]
     assert len(withdrawals) == 1
+
+
+# ---------------------------------------------------------------------- #
+# 换代时间线修复：晚到换代 / 同秒换代 / 承诺期内换代
+# ---------------------------------------------------------------------- #
+def _timeline_events():
+    events = client.get("/api/events").json()["events"]
+    return [
+        (e["type"], e["at"], e.get("processed_at"))
+        for e in events
+        if e["type"] in ("cutover", "route_withdrawn")
+    ]
+
+
+def test_late_cutover_records_cutover_before_withdrawal():
+    # 新路 t=90000 才就绪，晚于旧前缀承诺期限 t=86400。
+    # 修复前：撤路事件被记成 at=86400，在事件流里倒挂到换代之前。
+    submit(install_delay_seconds=90_000)
+    body = advance(to=90_000)
+
+    timeline = _timeline_events()
+    assert [e[0] for e in timeline] == ["cutover", "route_withdrawn"]
+    cutover, withdrawal = timeline
+    # 换代逻辑时刻就是就绪时刻
+    assert cutover[1] == 90_000
+    # 撤路逻辑时刻仍是它所兑现的承诺 deadline，但标记为换代当秒补处理
+    assert withdrawal[1] == USUAL_VALID
+    assert withdrawal[2] == 90_000
+    assert body["withdrawn_prefixes"] == [OLD]
+    # 旧路在换代前一直 active；换代同秒撤回，终态 withdrawn
+    routes = {r["prefix"]: r["route_state"] for r in client.get("/api/routes").json()["routes"]}
+    assert routes[OLD] == "withdrawn"
+    assert routes[NEW] == "active"
+
+
+def test_manual_late_cutover_same_second_ordering():
+    # 手动完成安装且时钟已越过 deadline：同一秒先换代、再撤路。
+    oid = submit().json()["order"]["id"]
+    advance(to=90_000)
+    # 完成前旧路仍然 active（旧地址至少沿原上联用到换代）
+    assert query(OLD_HOST)["route_state"] == "active"
+    client.post(f"/api/renumbering/{oid}/complete")
+
+    timeline = _timeline_events()
+    assert [e[0] for e in timeline] == ["cutover", "route_withdrawn"]
+    assert timeline[0][1] == 90_000
+    assert timeline[1][1] == USUAL_VALID
+    assert timeline[1][2] == 90_000  # 补处理时刻 = 换代时刻
+    assert query(OLD_HOST)["disposition"] == "withdrawn"
+    assert query(NEW_HOST)["uplink"] == BETA
+
+
+def test_cutover_exactly_at_deadline_withdraws_same_second():
+    # 换代与 deadline 落在同一秒：先 cutover 再 route_withdrawn，
+    # 二者逻辑时刻相同，且都不带 processed_at（准点发生，不是补处理）。
+    submit(install_delay_seconds=USUAL_VALID)
+    advance(to=USUAL_VALID)
+
+    timeline = _timeline_events()
+    assert [e[0] for e in timeline] == ["cutover", "route_withdrawn"]
+    assert timeline[0][1] == USUAL_VALID
+    assert timeline[1][1] == USUAL_VALID
+    assert timeline[0][2] is None
+    assert timeline[1][2] is None
+
+
+def test_cutover_inside_promise_window_retains_until_deadline():
+    # 换代时仍在承诺期内（t=10 < 86400）：旧路 retained，到期当刻才撤。
+    oid = submit().json()["order"]["id"]
+    advance(to=10)
+    client.post(f"/api/renumbering/{oid}/complete")
+
+    assert query(OLD_HOST)["route_state"] == "retained"
+    # 停在 deadline 前一秒，任何只读操作都不应触发撤路
+    advance(to=USUAL_VALID - 1)
+    assert query(OLD_HOST)["route_state"] == "retained"
+    assert query(OLD_HOST)["uplink"] == ALPHA
+
+    advance(to=USUAL_VALID)
+    timeline = _timeline_events()
+    assert [e[0] for e in timeline] == ["cutover", "route_withdrawn"]
+    assert timeline[0][1] == 10
+    assert timeline[1] == ("route_withdrawn", USUAL_VALID, None)
+    assert query(OLD_HOST)["disposition"] == "withdrawn"
+
+
+def test_old_route_stays_active_before_cutover_even_past_deadline():
+    # 旧地址沿原上联至少用到换代：换代前时钟越过 deadline，旧路也不得提前撤。
+    submit(install_delay_seconds=90_000)
+    advance(to=USUAL_VALID + 100)
+    routes = client.get("/api/routes").json()["routes"]
+    old = next(r for r in routes if r["prefix"] == OLD)
+    assert old["route_state"] == "active"
+    assert query(OLD_HOST)["disposition"] == "forward"
+    assert query(OLD_HOST)["uplink"] == ALPHA
+    # 此时事件流里还不能出现撤路
+    assert _timeline_events() == []
+
+
+def test_read_only_queries_never_trigger_withdrawal():
+    # 推进时钟或手动完成安装之外，路由表/事件/快照查询都是纯只读，不触发撤路。
+    oid = submit().json()["order"]["id"]
+    advance(to=10)
+    client.post(f"/api/renumbering/{oid}/complete")
+    advance(to=USUAL_VALID)  # 已到 deadline 当刻：advance 负责结算撤路
+    events_after_advance = len(client.get("/api/events").json()["events"])
+
+    # 之后大量只读调用：事件数与路由状态保持不变
+    for _ in range(3):
+        client.get("/api/routes")
+        client.get("/api/state")
+        client.get("/api/events")
+        query(OLD_HOST)
+        query(NEW_HOST)
+    assert len(client.get("/api/events").json()["events"]) == events_after_advance
+    assert query(OLD_HOST)["route_state"] == "withdrawn"
+
+
+def test_reads_do_not_settle_due_withdrawal_before_write():
+    # retained 旧路停在 deadline 前一秒：反复只读查询，状态保持 retained、
+    # 不提前产生撤路事件；撤路只能由下一次时钟推进结算。
+    oid = submit().json()["order"]["id"]
+    advance(to=10)
+    client.post(f"/api/renumbering/{oid}/complete")
+    advance(to=USUAL_VALID - 1)
+    assert query(OLD_HOST)["route_state"] == "retained"
+    client.get("/api/routes")
+    client.get("/api/state")
+    client.get("/api/events")
+    assert query(OLD_HOST)["route_state"] == "retained"
+    assert all(e[0] != "route_withdrawn" for e in _timeline_events())
+    # 下一次时钟推进到 deadline 才结算，且只撤一次
+    advance(to=USUAL_VALID)
+    assert query(OLD_HOST)["route_state"] == "withdrawn"
+    assert [e[0] for e in _timeline_events()].count("route_withdrawn") == 1
+
+
+def test_big_jump_matches_stepwise_timeline_and_routes():
+    # 一次跨过换代与到期，与按关键时刻逐步推进相比：事件类型/顺序/逻辑时刻、
+    # 最终路由、cutover 时刻必须一致（逐秒级别的生效秒数等价见引擎级测试）。
+    checkpoints = [
+        1,
+        9,
+        10,
+        11,
+        1000,
+        USUAL_VALID - 1,
+        USUAL_VALID,
+        USUAL_VALID + 1,
+        89_999,
+        90_000,
+        95_000,
+    ]
+
+    def scenario(big_jump: bool, delay: int):
+        client.post("/api/demo/reset")
+        submit(install_delay_seconds=delay)
+        if big_jump:
+            advance(to=95_000)
+        else:
+            for t in checkpoints:
+                advance(to=t)
+                # 每步都只读查询，确认查询不改变时间线
+                query(OLD_HOST)
+        timeline = _timeline_events()
+        routes = {r["prefix"]: r["route_state"] for r in client.get("/api/routes").json()["routes"]}
+        return timeline, routes, client.get("/api/state").json()["cutover_at"]
+
+    for delay in (10, USUAL_VALID, 90_000):
+        big_timeline, big_routes, big_cutover = scenario(True, delay)
+        small_timeline, small_routes, small_cutover = scenario(False, delay)
+        # 逻辑时间线（类型/顺序/at）一致；processed_at 属于观测时刻，允许不同
+        assert [(t, a) for (t, a, _) in big_timeline] == [(t, a) for (t, a, _) in small_timeline]
+        assert big_routes == small_routes
+        assert big_cutover == small_cutover
+        # 两种推进方式下撤路都只发生一次
+        assert [t for (t, _, _) in big_timeline].count("route_withdrawn") == 1
+        assert [t for (t, _, _) in small_timeline].count("route_withdrawn") == 1
+
+
+def test_engine_second_by_second_state_matches_big_jump():
+    # 引擎级（不走 HTTP）逐秒推进，逐秒比对旧路由状态，覆盖“生效秒数一致”。
+    from app.engine import DrillStore
+
+    def build(delay: int):
+        store = DrillStore()
+        store.reset()
+        store.submit_renumbering(
+            new_prefix=NEW,
+            new_uplink=BETA,
+            valid_lifetime_seconds=7200,
+            install_delay_seconds=delay,
+        )
+        return store
+
+    end = 95_000
+    for delay in (10, USUAL_VALID, 90_000):
+        step = build(delay)
+        step_states = {0: step.prefixes[OLD]["route_state"]}
+        for t in range(1, end + 1):
+            step.advance_clock(to=t)
+            step_states[t] = step.prefixes[OLD]["route_state"]
+
+        jump = build(delay)
+        jump.advance_clock(to=end)
+        cut = jump.cutover_at
+        # 由终态时间线反推大跳在每个虚拟秒应有的状态
+        jump_states = {
+            t: ("active" if t < cut else "retained" if t < USUAL_VALID else "withdrawn")
+            for t in range(0, end + 1)
+        }
+        assert step_states == jump_states
+        # 各状态生效秒数
+        for state in ("active", "retained", "withdrawn"):
+            assert sum(1 for v in step_states.values() if v == state) == sum(
+                1 for v in jump_states.values() if v == state
+            )
+        assert jump.prefixes[OLD]["route_state"] == "withdrawn"
+        assert jump.prefixes[NEW]["route_state"] == "active"
+
+
+def test_withdrawal_event_count_remains_single_under_interleaved_queries():
+    # 推进时钟的同时反复查路由，任何情况下撤路记录都只能有一条。
+    oid = submit().json()["order"]["id"]
+    advance(to=10)
+    client.post(f"/api/renumbering/{oid}/complete")
+    for t in (USUAL_VALID - 2, USUAL_VALID - 1, USUAL_VALID, USUAL_VALID + 1, USUAL_VALID + 100):
+        advance(to=t)
+        query(OLD_HOST)
+        client.get("/api/routes")
+        client.get("/api/events")
+    withdrawals = [
+        e for e in client.get("/api/events").json()["events"] if e["type"] == "route_withdrawn"
+    ]
+    assert len(withdrawals) == 1
+    assert withdrawals[0]["at"] == USUAL_VALID

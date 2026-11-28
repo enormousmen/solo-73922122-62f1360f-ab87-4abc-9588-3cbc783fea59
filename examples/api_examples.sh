@@ -88,4 +88,42 @@ run "新源地址：仍走 uplink-beta" \
   GET "/api/routes/query?source=2001:db8:20:2::1234"
 run "查看事件流" GET /api/events
 
+# ---------------------------------------------------------------------------
+line "场景 4：晚到换代——换代时刻(90000)已过旧前缀承诺期限(86400)，同秒先换代后撤路"
+run "重置" POST /api/demo/reset
+run "提交带 90000s 自动安装耗时的工单" POST /api/renumbering \
+  '{"new_prefix":"2001:db8:20:2::/64","new_uplink":"uplink-beta",
+    "valid_lifetime_seconds":7200,"install_delay_seconds":90000}'
+run "时钟先越过 86400 但换代尚未发生（旧地址仍须走 alpha）" \
+  POST /api/clock/advance '{"to":86500}'
+run "换代前查询旧地址：仍 active/forward、uplink-alpha" \
+  GET "/api/routes/query?source=2001:db8:10:1::23"
+run "时钟推进到 90000：自动换代，事件顺序 cutover -> route_withdrawn" \
+  POST /api/clock/advance '{"to":90000}'
+run "事件流：换代(at=90000)在前，撤路(at=86400, processed_at=90000)在后" \
+  GET "/api/events"
+run "晚到换代后旧地址：withdrawn、uplink=null" \
+  GET "/api/routes/query?source=2001:db8:10:1::23"
+
+# ---------------------------------------------------------------------------
+line "场景 5：承诺期内换代——旧路 retained 保留到 86400 再撤；只读查询不触发撤路"
+run "重置" POST /api/demo/reset
+run "提交工单（手动完成）" POST /api/renumbering \
+  '{"new_prefix":"2001:db8:20:2::/64","new_uplink":"uplink-beta",
+    "valid_lifetime_seconds":7200}'
+run "时钟到 t=10" POST /api/clock/advance '{"to":10}'
+run "完成安装 -> 换代（仍在承诺期内）" POST /api/renumbering/rn-1/complete
+run "时钟到截止前一秒 86399" POST /api/clock/advance '{"to":86399}'
+run "只读查询①：旧路仍 retained（查询不撤路）" \
+  GET "/api/routes/query?source=2001:db8:10:1::23"
+run "只读查询②：路由表视图" GET /api/routes
+run "只读查询③：事件流（事件数不应变化）" GET /api/events
+run "再查一次旧地址：仍 retained/alpha" \
+  GET "/api/routes/query?source=2001:db8:10:1::23"
+run "时钟推进到 86400：由写操作结算撤路" POST /api/clock/advance '{"to":86400}'
+run "旧地址：withdrawn、uplink=null" \
+  GET "/api/routes/query?source=2001:db8:10:1::23"
+run "事件流：cutover(at=10) -> route_withdrawn(at=86400)，撤路仅一条" \
+  GET /api/events
+
 line "完成。交互式文档：$BASE_URL/docs"

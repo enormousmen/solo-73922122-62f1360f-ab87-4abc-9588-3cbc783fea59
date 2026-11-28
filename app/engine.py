@@ -16,8 +16,20 @@
 5. 换代前排队、换代后才实际发出的 RA，以发送时刻的首选前缀为准。
 6. 旧前缀在 RA 中最多通告 ``deadline - now`` 的剩余有效期，因此换代后的
    RA 不会再把承诺截止时刻向后推。
-7. 虚拟时间到达截止时刻后，旧前缀路由撤回；旧源地址不再有出站上联，
-   新前缀源地址仍走新上联。
+7. 旧地址沿原上联至少使用到换代：换代前旧路由始终 active，即使虚拟时钟
+   已越过旧前缀的承诺截止时刻也不会提前撤路。
+8. 换代时刻的时间线（同一秒内事件顺序固定为：先 cutover，再 route_withdrawn）：
+   - 换代时 ``now >= deadline``（已到/已过最晚承诺期限）：先在该秒记录
+     cutover，旧路由随即在 *同一秒* 撤回并记录一次 route_withdrawn；
+   - 换代时 ``now < deadline``（仍在承诺期内）：旧路由转 retained 保留，
+     到 deadline 当刻才撤回。
+9. 状态迁移只由“写操作”驱动：推进虚拟时钟（advance_clock）或手动完成安装
+   （complete_install）。路由表查询、事件查询、快照等 *只读* 操作绝不触发
+   撤路或任何状态变更。
+10. 一次跨越多时刻的大跳推进，与逐时刻小步推进相比，事件类型/顺序/逻辑时刻、
+    各路由状态的生效秒数与最终路由表完全一致。
+11. 虚拟时间到达截止时刻后，旧前缀路由撤回；旧源地址不再有出站上联，
+    新前缀源地址仍走新上联。
 """
 
 from __future__ import annotations
@@ -238,8 +250,18 @@ class DrillStore:
                 deadline = until if deadline is None else max(deadline, until)
         return deadline
 
-    def process_due(self) -> list[str]:
-        """撤回所有已到承诺截止时刻的 retained 旧路由。返回状态发生变化的前缀。"""
+    def _settle_due_withdrawals(self) -> list[str]:
+        """处理已到期的 retained 旧路由撤回。**只允许写操作调用**。
+
+        撤路规则（与不变量 7/8 一致）：
+        - 仅处理 ``retained`` 路由；``active`` 旧路由（尚未换代）即使时钟越过
+          deadline 也不撤——旧地址沿原上联至少使用到换代；
+        - ``retained`` 且 ``now >= deadline``：撤回，事件逻辑时刻记为 deadline，
+          若实际处理时刻晚于 deadline，则带 ``processed_at`` 标明补处理时刻；
+        - 状态守卫保证同一条路由最多撤回一次，重复调用幂等、不重复记事件。
+
+        返回状态发生变化的前缀列表。
+        """
         changed: list[str] = []
         for prefix, record in list(self.prefixes.items()):
             if record["route_state"] != "retained":
@@ -250,6 +272,7 @@ class DrillStore:
             record["route_state"] = "withdrawn"
             changed.append(prefix)
             if deadline is None:
+                # 没有任何已发送 RA 承诺：换代当时即到期（见 _apply_cutover）。
                 self._event(
                     "route_withdrawn",
                     f"旧前缀 {prefix} 没有任何已发送 RA 承诺，"
@@ -307,6 +330,11 @@ class DrillStore:
             delta = target - old_now
             completed_at: int | None = None
 
+            # 时间线结算严格按时刻先后进行，保证大跳与逐时刻小步推进等价：
+            # 1) 安装耗时在跨越的区间内累计，到达 install_delay 时先换代；
+            # 2) 时钟落到目标时刻；
+            # 3) 再处理落在 (old_now, target] 区间内的到期撤路。
+            # 换代与到期落在同一秒时，_apply_cutover 内部保证“先换代、后撤路”。
             order = self.order
             if (
                 order is not None
@@ -318,17 +346,19 @@ class DrillStore:
                 if delta >= remaining_work:
                     completed_at = old_now + max(remaining_work, 0)
                     order["install_elapsed_seconds"] = delay
-                    self.now = target
+                    # 先把虚拟时钟落到真实换代时刻完成 cutover（含同秒到期撤路），
+                    # 再继续走到 target，保证大跳与逐时刻推进的结算时刻完全一致。
+                    self.now = completed_at
                     self._apply_cutover(at=completed_at)
                 else:
                     order["install_elapsed_seconds"] += delta
 
             self.now = target
-            self.process_due()
+            self._settle_due_withdrawals()
 
             new_events = self.events[event_count_before:]
             # 从本次调用产生的事件汇总撤路前缀：撤路可能发生在上面
-            # _apply_cutover 内嵌的 process_due 中，不能只取最外层返回值。
+            # _apply_cutover 内嵌的 _settle_due_withdrawals 中，不能只取最外层返回值。
             withdrawn: list[str] = []
             for event in new_events:
                 prefix = event.get("prefix")
@@ -576,7 +606,17 @@ class DrillStore:
             return order
 
     def _apply_cutover(self, at: int) -> None:
-        """新路由就绪：切换首选前缀，旧路由进入 retained 保留期。"""
+        """新路由就绪：切换首选前缀，旧路由进入 retained 保留期。
+
+        时间线规则（不变量 7/8）：
+        - 旧地址沿原上联 *至少* 用到换代，因此本方法之前旧路由一直是 active；
+        - 换代时刻 ``at >= deadline``（已到/已过最晚承诺期限）：先在该秒记录
+          cutover，旧路由转 retained 后立即由同一次结算撤回，事件顺序固定为
+          “cutover 在前、route_withdrawn 在后”，撤路事件的逻辑时刻为 deadline
+          （晚于 deadline 补处理时另带 processed_at=at）；
+        - 换代时刻 ``at < deadline``（仍在承诺期内）：旧路由 retained 保留，
+          到期撤路留给后续 advance_clock 的结算。
+        """
         order = self.order
         assert order is not None
         order["status"] = "ready"
@@ -589,18 +629,23 @@ class DrillStore:
         self.preferred_prefix = order["new_prefix"]
 
         self.prefixes[order["new_prefix"]]["route_state"] = "active"
-        self.prefixes[self.lan["original_prefix"]]["route_state"] = "retained"
+        old_prefix = self.lan["original_prefix"]
+        self.prefixes[old_prefix]["route_state"] = "retained"
 
-        deadline = self.promised_deadline(self.lan["original_prefix"])
+        deadline = self.promised_deadline(old_prefix)
+        if deadline is not None and at >= deadline:
+            deadline_note = (
+                f"换代时刻 t={at}s 已到旧前缀 RA 最晚承诺期限 t={deadline}s，"
+                "同一秒内先换代、随即撤回旧保留路由。"
+            )
+        elif deadline is not None:
+            deadline_note = f"原前缀进入保留期，最晚承诺有效时刻 t={deadline}s。"
+        else:
+            deadline_note = "但没有任何旧前缀 RA 承诺，立即到期。"
         self._event(
             "cutover",
             f"新前缀 {order['new_prefix']} 经 {order['new_uplink']} 的路由就绪，"
-            "此后 RA 只推荐新前缀；原前缀进入保留期，"
-            + (
-                f"最晚承诺有效时刻 t={deadline}s。"
-                if deadline is not None
-                else "但没有任何旧前缀 RA 承诺，立即到期。"
-            ),
+            "此后 RA 只推荐新前缀；" + deadline_note,
             at=at,
             processed_at=self.now if self.now != at else None,
             order_id=order["id"],
@@ -608,7 +653,8 @@ class DrillStore:
             preferred_prefix=self.preferred_prefix,
             old_prefix_deadline=deadline,
         )
-        self.process_due()
+        # 幂等：at >= deadline 时在同一秒补记一次撤路；未到期则什么都不做。
+        self._settle_due_withdrawals()
 
     # ------------------------------------------------------------------ #
     # RA 排队 / 发送
@@ -646,7 +692,8 @@ class DrillStore:
         note: str | None,
         queued: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        self.process_due()
+        # 注意：发送 RA 是通告动作，不负责时间线结算；撤路只由时钟推进/手动
+        # 完成安装驱动。这里直接读取当前路由状态，保持“查询/通告不触发撤路”。
         self._ad_seq += 1
 
         entries: list[dict[str, Any]]
@@ -771,7 +818,7 @@ class DrillStore:
                 addr = ipaddress.IPv6Address(source.strip())
             except (ValueError, AttributeError):
                 raise DrillError(400, "invalid_source", f"不是合法的 IPv6 源地址: {source!r}")
-            self.process_due()
+            # 纯只读查询：不调用任何结算逻辑，查询本身绝不触发撤路。
             source_compressed = addr.compressed
 
             matches: list[tuple[int, str, dict[str, Any]]] = []
@@ -865,7 +912,7 @@ class DrillStore:
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
-            self.process_due()
+            # 纯只读快照：不结算到期撤路（撤路只由写操作驱动）。
             old_deadline = self.promised_deadline(self.lan["original_prefix"])
             return {
                 "clock": self.clock_view(),

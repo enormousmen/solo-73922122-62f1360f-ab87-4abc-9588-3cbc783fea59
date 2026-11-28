@@ -7,6 +7,10 @@
   2. 跨换代发送：换代前排队 RA，换代后 flush，发送时采用新首选前缀，
      旧前缀只通告剩余有效期
   3. 旧路由到期：推进虚拟时钟到承诺最晚时刻，旧源地址撤路，新源地址不受影响
+  4. 晚到换代（换代时刻已过承诺期限）：同一秒先记换代再记一次撤路，
+     事件流中换代始终排在撤路之前
+  5. 承诺期内换代：旧路 retained 保留到期满再撤；一次大跳与逐时刻推进的
+     事件顺序、生效秒数、最终路由一致；只读查询绝不触发撤路
 
 用法：
   python3 examples/demo.py                      # 默认 http://127.0.0.1:8000
@@ -307,6 +311,159 @@ def main() -> int:
     _, events = api.call("GET", "/api/events")
     withdrawals = [e for e in events["events"] if e["type"] == "route_withdrawn"]
     check("事件流中恰有一条 route_withdrawn", len(withdrawals) == 1)
+
+    # ------------------------------------------------------------------ #
+    section("场景 4：换代时间线 —— 晚到换代（已过承诺期限）同秒先换代后撤路")
+    # ------------------------------------------------------------------ #
+    # 新路 t=90000 才就绪，晚于旧前缀 RA 最晚承诺期限 t=86400。
+    # 修复前：撤路被记成 at=86400，在事件列表里倒挂到换代之前。
+    api.call("POST", "/api/demo/reset")
+    api.call(
+        "POST",
+        "/api/renumbering",
+        {
+            "new_prefix": NEW,
+            "new_uplink": BETA,
+            "valid_lifetime_seconds": 7200,
+            "install_delay_seconds": 90000,
+        },
+    )
+    # 时钟先越过 deadline 但换代尚未发生：旧地址必须仍沿原上联转发
+    api.call("POST", "/api/clock/advance", {"to": USUAL_VALID + 100})
+    _, q = api.call("GET", f"/api/routes/query?source={OLD_HOST}")
+    check(
+        "换代前即使越过承诺期限，旧地址仍 active/forward 走 alpha",
+        q["route_state"] == "active" and q["uplink"] == ALPHA,
+        str(q),
+    )
+    _, adv = api.call("POST", "/api/clock/advance", {"to": 90000})
+    show(
+        "晚到换代当次推进的事件（应先 cutover 再 route_withdrawn）",
+        [
+            {
+                "type": e["type"],
+                "at": e["at"],
+                "processed_at": e.get("processed_at"),
+                "message": e["message"],
+            }
+            for e in adv["events"]
+        ],
+    )
+    types = [e["type"] for e in adv["events"]]
+    check(
+        "同一次推进内事件顺序为 cutover -> route_withdrawn",
+        types == ["cutover", "route_withdrawn"],
+        str(types),
+    )
+    cutover_ev, withdraw_ev = adv["events"][0], adv["events"][1]
+    check("换代事件逻辑时刻为就绪时刻 90000", cutover_ev["at"] == 90000)
+    check("撤路事件逻辑时刻仍为承诺 deadline 86400", withdraw_ev["at"] == USUAL_VALID)
+    check(
+        "撤路事件带 processed_at=90000 标明换代当秒补处理", withdraw_ev.get("processed_at") == 90000
+    )
+    check("响应只汇总一次撤路前缀", adv["withdrawn_prefixes"] == [OLD])
+
+    _, events = api.call("GET", "/api/events")
+    timeline = [
+        (e["type"], e["at"])
+        for e in events["events"]
+        if e["type"] in ("cutover", "route_withdrawn")
+    ]
+    check(
+        "全局事件流中换代排在撤路之前",
+        [t[0] for t in timeline] == ["cutover", "route_withdrawn"],
+        str(timeline),
+    )
+    _, qold = api.call("GET", f"/api/routes/query?source={OLD_HOST}")
+    _, qnew = api.call("GET", f"/api/routes/query?source={NEW_HOST}")
+    check(
+        "晚到换代后旧地址 withdrawn、uplink=null",
+        qold["disposition"] == "withdrawn" and qold["uplink"] is None,
+    )
+    check("晚到换代后新地址仍走 beta", qnew["uplink"] == BETA)
+
+    # ------------------------------------------------------------------ #
+    section("场景 5：换代时间线 —— 承诺期内换代，旧路保留到期满再撤（大跳=小步）")
+
+    # ------------------------------------------------------------------ #
+    def run_promise_window(big_jump: bool):
+        api.call("POST", "/api/demo/reset")
+        _, resp = api.call(
+            "POST",
+            "/api/renumbering",
+            {"new_prefix": NEW, "new_uplink": BETA, "valid_lifetime_seconds": 7200},
+        )
+        oid = resp["order"]["id"]
+        api.call("POST", "/api/clock/advance", {"to": 10})
+        api.call("POST", f"/api/renumbering/{oid}/complete")
+        if big_jump:
+            # 一次跨过保留期与到期时刻
+            _, adv = api.call("POST", "/api/clock/advance", {"to": 90000})
+        else:
+            # 逐个关键时刻推进，并在每一步之间只读查询（查询不得触发撤路）
+            adv = None
+            withdraw_response = None
+            for t in (USUAL_VALID - 1, USUAL_VALID, USUAL_VALID + 1, 90000):
+                _, adv = api.call("POST", "/api/clock/advance", {"to": t})
+                if t == USUAL_VALID:
+                    withdraw_response = adv
+                api.call("GET", f"/api/routes/query?source={OLD_HOST}")
+                api.call("GET", "/api/routes")
+                api.call("GET", "/api/events")
+            # 小步模式下撤路由推进到 deadline 的那一次响应报告
+            adv = withdraw_response
+        _, events = api.call("GET", "/api/events")
+        tl = [
+            (e["type"], e["at"])
+            for e in events["events"]
+            if e["type"] in ("cutover", "route_withdrawn")
+        ]
+        _, qold = api.call("GET", f"/api/routes/query?source={OLD_HOST}")
+        return tl, qold, adv
+
+    tl_big, qold_big, adv_big = run_promise_window(big_jump=True)
+    tl_small, qold_small, adv_small = run_promise_window(big_jump=False)
+    check(
+        "承诺期内换代：大跳与小步的逻辑事件时间线一致",
+        tl_big == tl_small,
+        f"{tl_big} vs {tl_small}",
+    )
+    check(
+        "事件顺序为 cutover(t=10) -> route_withdrawn(t=86400)",
+        tl_big == [("cutover", 10), ("route_withdrawn", USUAL_VALID)],
+        str(tl_big),
+    )
+    check(
+        "两种推进最终旧地址均 withdrawn",
+        qold_big["disposition"] == "withdrawn" and qold_small["disposition"] == "withdrawn",
+    )
+    check("大跳响应同样只汇总一次撤路", adv_big["withdrawn_prefixes"] == [OLD])
+    check("小步响应同样只汇总一次撤路", adv_small["withdrawn_prefixes"] == [OLD])
+
+    # 只读保证：停在 deadline 前一秒，反复查询不得提前撤路
+    api.call("POST", "/api/demo/reset")
+    _, resp = api.call(
+        "POST",
+        "/api/renumbering",
+        {"new_prefix": NEW, "new_uplink": BETA, "valid_lifetime_seconds": 7200},
+    )
+    oid = resp["order"]["id"]
+    api.call("POST", "/api/clock/advance", {"to": 10})
+    api.call("POST", f"/api/renumbering/{oid}/complete")
+    api.call("POST", "/api/clock/advance", {"to": USUAL_VALID - 1})
+    _, events_before = api.call("GET", "/api/events")
+    for _ in range(3):
+        api.call("GET", f"/api/routes/query?source={OLD_HOST}")
+        api.call("GET", "/api/routes")
+        api.call("GET", "/api/state")
+    _, events_after = api.call("GET", "/api/events")
+    _, q = api.call("GET", f"/api/routes/query?source={OLD_HOST}")
+    check("只读查询不产生任何新事件", len(events_after["events"]) == len(events_before["events"]))
+    check(
+        "deadline 前只读查询时旧路仍 retained/alpha",
+        q["route_state"] == "retained" and q["uplink"] == ALPHA,
+        str(q),
+    )
 
     # ------------------------------------------------------------------ #
     print("\n" + "#" * 78)

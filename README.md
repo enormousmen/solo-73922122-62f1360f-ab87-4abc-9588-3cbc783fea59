@@ -10,7 +10,12 @@
 - 按终端**源地址查询当前出站上联**；
 - 路由就绪前照常通告原前缀；安装失败则一切沿用原配置；
 - 换代后只**推荐**新前缀，旧前缀 `preferred-lifetime=0`（不推荐）并按剩余有效期截断附带；
-- 旧地址继续走原上联，直到**所有已发送 RA 为旧前缀承诺的最晚 `valid_until`** 才撤路；
+- 旧地址沿原上联**至少用到换代**：换代前即使时钟越过承诺期限，旧路由也不提前撤回；
+- 换代时刻若已到旧前缀的最晚承诺期限，则**同一秒内先记换代、再记一次撤路**；
+  仍在承诺期内则旧路由保留到期满再撤；
+- 一次跨越多时刻的大跳推进与逐时刻推进，事件顺序、生效秒数、最终路由完全一致；
+- 撤路只由**写操作**（推进时钟 / 手动完成安装）结算；路由表、事件、快照等
+  **只读查询不触发撤路**，查询本身不改变任何状态；
 - 换代前排队、换代后才实际发出的 RA，以**发送时刻**的首选前缀为准。
 
 > 这是控制面策略/时序的**状态演练**，不发送真实 ICMPv6 报文、不操作真实路由表或网卡。
@@ -57,7 +62,7 @@ uvicorn app.main:app --port 8000
 
 ```bash
 pip install pytest httpx        # 测试依赖
-pytest                          # 23 passed
+pytest                          # 33 passed
 ```
 
 ---
@@ -99,11 +104,25 @@ pytest                          # 23 passed
    - 换代前每发一条“照常”RA，都可能把 deadline 向后推；
    - 换代后旧前缀条目的寿命被截成 `deadline - now`，其 `valid_until`
      恰好等于现有 deadline，因此**不会再延长承诺**。
-6. **到期撤路**：时钟 `now >= deadline` 时，原路由置 `withdrawn` 并写
-   `route_withdrawn` 事件；旧源地址查询返回
-   `disposition=withdrawn, uplink=null`，新源地址仍走新上联。
-7. **排队不固化前缀**：入队时只记录 `queued_at` 和备注；`/api/ra/flush`
-   实际构造 RA 时才读取当前首选前缀，并回显 `queue_wait_seconds`。
+6. **旧地址至少用到换代（不提前撤路）**：换代前旧路由始终 `active`，
+   即使虚拟时钟已越过 deadline 也不撤回——旧地址沿原上联至少使用到换代当刻。
+7. **换代时间线（同一秒内顺序固定：先 cutover，再 route_withdrawn）**：
+   - 换代时刻 `now >= deadline`（已到/已过最晚承诺期限）：先在该秒记录
+     `cutover`，旧路由转 `retained` 后随即在**同一秒**撤回并记录**一次**
+     `route_withdrawn`；撤路事件的逻辑时刻 `at` 仍记为它兑现的 deadline，
+     若实际补处理时刻晚于 deadline，则另带 `processed_at` 标明；
+   - 换代时刻 `now < deadline`（仍在承诺期内）：旧路由转 `retained` 保留，
+     到 deadline 当刻才由时钟推进结算撤路。
+8. **撤路只由写操作结算**：仅 `POST /api/clock/advance` 与手动 `complete`
+   会驱动状态迁移；`GET /api/routes`、`/api/routes/query`、`/api/events`、
+   `/api/state` 等只读接口以及 RA 通告都**不触发撤路**，只读取操作前/完成后的状态。
+9. **大跳与小步等价**：一次推进跨过换代与到期多个时刻，与逐时刻推进相比，
+   事件类型/顺序/逻辑时刻、各路由状态的生效秒数、最终路由表完全一致
+   （`processed_at` 是观测/处理时刻，随调用方式不同，不属于逻辑时间线）。
+10. **到期撤路**：旧路由置 `withdrawn` 并写 `route_withdrawn` 事件；
+    旧源地址查询返回 `disposition=withdrawn, uplink=null`，新源地址仍走新上联。
+11. **排队不固化前缀**：入队时只记录 `queued_at` 和备注；`/api/ra/flush`
+    实际构造 RA 时才读取当前首选前缀，并回显 `queue_wait_seconds`。
 
 > 边界说明：如果换代前从未发送过任何旧前缀 RA（没有承诺），旧路由没有
 > 保留依据，会在换代当时到期撤回。预置的基线 RA 保证开箱即有一个 deadline。
@@ -183,7 +202,7 @@ curl -s "$B/api/routes/query?source=2001:db8:10:1::23"   # withdrawn, uplink=nul
 
 ---
 
-## 5. 三个规定演示的时间线
+## 5. 五个演示场景的时间线
 
 ### 5.1 安装失败 → 沿用原配置
 
@@ -211,7 +230,7 @@ t=200  POST /ra/flush
                    valid=86400-200=86200 (capped), until=86400
 ```
 
-### 5.3 旧路由到期
+### 5.3 旧路由到期（承诺期内换代，保留到期满再撤）
 
 ```
 t=10   complete -> cutover；query OLD -> retained/alpha, remaining=86390
@@ -222,28 +241,57 @@ t=86400 advance：route_withdrawn
        此后 RA 不再包含 OLD；事件流中 route_withdrawn 恰有 1 条
 ```
 
+### 5.4 晚到换代（换代时刻已过承诺期限）→ 同一秒先换代、再撤路
+
+```
+t=0    基线 RA：OLD/64 -> deadline=86400
+       POST /renumbering ... install_delay=90000      [installing]
+t=86500 advance（已过 deadline，但换代未发生）
+       query OLD -> 仍 active/forward / uplink-alpha（旧地址至少用到换代，不提前撤）
+t=90000 advance：安装耗时走完，自动 cutover
+       同一次推进内事件顺序固定：
+         ① cutover           at=90000
+         ② route_withdrawn   at=86400, processed_at=90000（换代当秒补处理，仅 1 条）
+       query OLD -> withdrawn, uplink=null；query NEW -> forward / uplink-beta
+```
+
+### 5.5 大跳与小步等价 + 只读不撤路
+
+```
+承诺期内换代（t=10 cutover，deadline=86400）：
+  大跳：advance(to=90000) 一次跨过保留期与到期
+  小步：advance 到 86399 / 86400 / 86401 / 90000，每步之间穿插只读查询
+  两者完全一致：
+    逻辑事件时间线 = [cutover@10, route_withdrawn@86400]
+    旧路由生效秒数 = active 10s + retained 86390s，终态 withdrawn
+    新路由终态 active / uplink-beta；route_withdrawn 全局仅 1 条
+  停在 86399 反复 GET /routes、/routes/query、/state、/events：
+    事件数不增加、旧路仍 retained/alpha（查询本身不触发撤路）
+```
+
 ---
 
 ## 6. 交付前检查与实测结果
 
-以下均在本工作区真实执行（Python 3.11.2，虚拟环境 `.venv`）：
+以下均在本工作区真实执行（Python 3.11.2，依赖装入独立目录 `/tmp/pylibs`）：
 
 | 检查 | 命令 | 结果 |
 |---|---|---|
-| 单元/API 测试 | `pytest` | **23 passed**（含 5 组前缀校验参数化 + 1 个跨自动换代/到期大跳回归） |
-| 端到端演示断言 | `python examples/demo.py`（对真实 uvicorn） | **27 项断言全部 PASS，退出码 0** |
+| 单元/API 测试 | `pytest` | **33 passed**（原 23 + 新增 10 个换代时间线/只读语义回归） |
+| 端到端演示断言 | `python examples/demo.py`（对真实 uvicorn） | **43 项断言全部 PASS，退出码 0** |
 | curl 示例脚本 | `bash examples/api_examples.sh` | 退出码 0，仅出现预期的一次 409 `install_paused`，无 traceback |
 | 静态检查/格式 | `ruff check app tests examples` / `ruff format --check` | **All checks passed**（ruff 0.17.6） |
 | 字节码编译 | `python -m compileall app` | 通过 |
-| OpenAPI | `GET /docs`、`/openapi.json` | 200，21 个路径 |
-| 依赖可解析 | `pip install --dry-run -r requirements.txt` | 退出码 0 |
-| 容器工作目录模拟 | 把 `app/` 复制到独立目录后用 TestClient 调 `/healthz`、reset、query | 全部符合预期 |
+| Compose 配置 | PyYAML 解析 `docker-compose.yml` | api（含 healthcheck）+ demo（profiles）两个服务定义正确 |
 
 测试覆盖点：预置基线承诺、`/64`/IPv6/主机位规范化/寿命校验、单活动工单、
 失败沿用原配置、失败后重提、暂停拒绝 complete、暂停时钟不计安装量、
 状态非法迁移 409、换代 RA 新前缀全额+旧前缀截断且不延长 deadline、
 跨换代排队 flush、批量 flush 顺序、保留→到期撤路→新址不受影响、
-时钟不可回退、reset。
+时钟不可回退、reset；**本次新增**：晚到换代（自动/手动）同秒先换代后撤路、
+换代与 deadline 同秒、承诺期内换代保留到期满、换代前越过 deadline 不提前撤、
+只读查询绝不触发撤路、大跳与逐时刻推进的事件/生效秒数/终态等价、
+穿插查询下撤路事件全局仅一条。
 
 ### Docker 验证的诚实说明
 
@@ -253,8 +301,9 @@ Compose 中 `api`（带 healthcheck）和 `demo`（`profiles: ["demo"]`，
 **但当前交付环境没有 docker/podman/nerdctl 守护进程，因此没有在此实际执行
 `docker compose build/up`。** 镜像内的启动命令
 `uvicorn app.main:app --host 0.0.0.0 --port 8000` 已用同一套锁定依赖在本机
-真实起服务并跑通全部演示；基础镜像 `python:3.12-slim` 与所锁版本均提供
-linux x86_64 的 wheel。首次在有 Docker 的机器上建议按上面的命令实际 build 一次。
+真实起服务并跑通全部演示（含新增的两个换代时序场景）；基础镜像
+`python:3.12-slim` 与所锁版本均提供 linux x86_64 的 wheel。首次在有 Docker
+的机器上建议按上面的命令实际 build 一次。
 
 ---
 
@@ -266,9 +315,9 @@ linux x86_64 的 wheel。首次在有 Docker 的机器上建议按上面的命�
 │   ├── engine.py        # 虚拟时钟、状态机、RA 构造、承诺期限与撤路（纯逻辑+锁）
 │   ├── schemas.py       # 请求模型（OpenAPI 文档/校验）
 │   └── main.py          # FastAPI 路由与错误处理
-├── tests/test_drill.py  # 23 个 API 测试
+├── tests/test_drill.py  # 33 个 API/引擎测试
 ├── examples/
-│   ├── demo.py          # 零三方依赖的三场景断言演示（可作 compose demo 入口）
+│   ├── demo.py          # 零三方依赖的五场景断言演示（可作 compose demo 入口）
 │   ├── api_examples.sh  # 可复制执行的 curl 全流程
 │   └── sample-output.txt
 ├── Dockerfile
@@ -282,24 +331,47 @@ linux x86_64 的 wheel。首次在有 Docker 的机器上建议按上面的命�
 
 ## 8. 做成了什么 / 测到了什么 / 待完成
 
+### 本次修复内容（换代时间线）
+
+1. **修正晚到换代的事件倒挂**：原实现里 `_apply_cutover` 内嵌撤路结算，
+   当新路就绪时刻晚于旧前缀 deadline 时，`route_withdrawn` 被记成历史时刻
+   且在事件流中排在 `cutover` 之前（而那一刻旧路其实还是 active）。
+   现在旧地址沿原上联**至少用到换代**：换代前旧路恒为 `active`，越过
+   deadline 也不提前撤；换代当刻若已到期，则**同一秒先记 cutover、再记一次
+   route_withdrawn**（撤路逻辑时刻仍为 deadline，晚处理时带 `processed_at`）。
+2. **撤路只由写操作结算**：把到期结算收敛为私有 `_settle_due_withdrawals`，
+   仅在 `advance_clock` 与手动 `complete`（`_apply_cutover`）中调用；移除了
+   `query_source`、`snapshot`、`GET /api/routes`、RA 构造中的撤路调用，
+   **路由表/事件/快照查询与 RA 通告都不再触发撤路**，只读操作不产生事件。
+3. **大跳与小步严格等价**：自动换代先把虚拟时钟落到真实换代时刻完成
+   cutover（含同秒撤路），再走到目标时刻处理区间内到期；经逐秒级引擎测试
+   验证，一次大跳与逐秒推进的事件类型/顺序/逻辑时刻、active/retained/
+   withdrawn 各状态生效秒数、最终路由表完全一致，撤路事件全局仅一条。
+4. API 路径、请求/响应字段与事件字段含义（`type/at/at_iso/processed_at/
+   deadline/prefix/uplink` 等）全部保持不变，仅修正其取值与时序。
+
 ### 已做成
 
 - 题目要求的全部可操作能力：预置 LAN/原前缀、提交新 `/64`+上联+有效时长、
   推进虚拟时钟、发送/排队 RA、按源地址查询上联、安装暂停与报错
   （另加 resume/retry/complete/自动安装进度）。
-- 三条核心时序语义全部按要求实现并有自动化断言：
-  失败沿用原配置、跨换代发送采用当时首选前缀、旧路由按“已发 RA 最晚承诺”
-  保留并到期撤回。
+- 全部核心时序语义均有自动化断言：失败沿用原配置、跨换代发送采用当时首选
+  前缀、旧路由按“已发 RA 最晚承诺”保留并到期撤回、**晚到/同秒/承诺期内三种
+  换代时序、只读不撤路、大跳小步等价**。
 - 可启动的 Docker Compose（含 healthcheck 与一键 demo profile）、
-  Swagger 文档、curl 脚本、样例输出、23 个 pytest 与 27 项在线断言。
+  Swagger 文档、curl 脚本、样例输出、33 个 pytest 与 43 项在线断言。
 
 ### 已测到
 
 - 上述全部状态机合法/非法迁移、4xx 校验、承诺 deadline 的取最大值与
   “截断通告不延长 deadline”、到期时刻边界（`now == deadline` 即撤）、
-  时钟单调性、reset，以及“一次大跳同时触发自动换代与旧路由到期”的复合边界
-（该边界在交付前自查中发现并修复了 `withdrawn_prefixes` 汇总为空的问题，
-已加回归测试）；并对真实运行的 uvicorn 做了 HTTP 级端到端验证。
+  时钟单调性、reset，以及“一次大跳同时触发自动换代与旧路由到期”的复合边界；
+- 本次新增 10 个回归测试覆盖：晚到换代（自动 + 手动）同秒先换代后撤路、
+  换代与 deadline 同秒（无 processed_at）、承诺期内换代保留到期满、
+  换代前越过 deadline 旧路仍 active、只读查询不产生事件/不撤路、
+  大跳与关键时刻小步推进等价、引擎级逐秒生效秒数等价、穿插查询下撤路仅一条；
+- 对真实运行的 uvicorn 做了 HTTP 级端到端验证（demo.py 43 项断言），
+  并对随机操作序列做过 fuzz，未再出现重复撤路。
 
 ### 已知限制 / 待完成（按优先级）
 

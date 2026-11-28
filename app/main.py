@@ -32,7 +32,10 @@ app = FastAPI(
         "- 新路由安装可 pause / resume / fail / retry / complete；\n"
         "- 推进虚拟时钟、排队/发送 RA；\n"
         "- 按源地址查询出站上联；\n"
-        "- 旧前缀沿原上联保留到已发 RA 承诺的最晚 valid_until，到期撤路。"
+        "- 旧地址沿原上联至少用到换代：换代时已到承诺期限则同一秒先换代再撤路，\n"
+        "  仍在承诺期内则旧路保留到期满再撤；\n"
+        "- 撤路只由推进时钟/手动完成安装结算，路由表与事件查询为纯只读，不触发撤路；\n"
+        "- 一次大跳与逐时刻推进的事件顺序、生效秒数、最终路由一致。"
     ),
 )
 
@@ -123,7 +126,7 @@ def get_lan() -> dict[str, Any]:
 
 @app.get("/api/routes", tags=["routes"])
 def list_routes() -> dict[str, Any]:
-    store.process_due()
+    # 纯只读：路由表查询不触发到期撤路，撤路只由时钟推进/手动完成安装驱动。
     return {
         "clock": store.clock_view(),
         "preferred_prefix": store.preferred_prefix,
